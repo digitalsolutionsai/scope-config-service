@@ -1,0 +1,85 @@
+name: Email Leak Guard
+
+# Detects commits whose author/committer email is on a blocklist.
+# GitHub Free cannot block such pushes (ruleset email rules are Enterprise-only),
+# so this workflow fails and opens an issue so the history can be rewritten fast.
+#
+# The blocklist holds SHA-256 hashes of lowercase emails, never the emails
+# themselves, because this repository is public.
+# Add one with: printf '%s' 'someone@example.com' | sha256sum
+# The canary hash belongs to leak-canary@invalid.example and is only for tests.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Scan commit emails
+        id: scan
+        env:
+          BLOCKED_HASHES: |
+            525b320cfc60cb19954aa48c2e85d228871825056e019a7ffcda54af245f3ff8
+            a681c0a9e8844e94365c0df6c3fe03a534d61de984c5501a11a0f4b22cdbbcb1
+            506f583b94e0187b35e942bb938906cfe5546abf5c7d8dc4e185549ca49780a4
+        run: |
+          set -euo pipefail
+          # Whole history reachable from the pushed commit: the repo is small,
+          # and this also catches old history merged back in from a stale clone.
+          hits=""
+          while read -r sha ae ce; do
+            for e in "$ae" "$ce"; do
+              h=$(printf '%s' "${e,,}" | sha256sum | cut -d' ' -f1)
+              if grep -qx "$h" <<<"$BLOCKED_HASHES"; then
+                hits+="$sha"$'\n'
+                break
+              fi
+            done
+          done < <(git log HEAD --format='%H %ae %ce')
+          hits=$(printf '%s' "$hits" | sort -u | sed '/^$/d')
+          if [ -z "$hits" ]; then
+            echo "No blocked emails found."
+            exit 0
+          fi
+          count=$(wc -l <<<"$hits")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          { echo 'commits<<EOF'; echo "$hits"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
+          for sha in $hits; do
+            echo "::error::Commit $sha uses a blocked author/committer email"
+          done
+          exit 1
+
+      - name: Open or update issue
+        if: failure() && steps.scan.outputs.count != '' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          PUSHER: ${{ github.actor }}
+          COUNT: ${{ steps.scan.outputs.count }}
+          COMMITS: ${{ steps.scan.outputs.commits }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Email leak guard: blocked commit email pushed"
+          body=$(printf '**Ref:** `%s`\n**Pushed by:** @%s\n**Commits with a blocked email:** %s\n**Run:** %s\n\n<details><summary>Commit SHAs</summary>\n\n```\n%s\n```\n</details>\n\nRewrite the history with `git filter-repo --mailmap`, force-push, and ask everyone with a clone to re-clone.\n' \
+            "$REF" "$PUSHER" "$COUNT" "$RUN_URL" "$COMMITS")
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
